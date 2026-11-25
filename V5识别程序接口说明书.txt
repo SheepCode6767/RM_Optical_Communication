@@ -1,0 +1,264 @@
+V5黑白灯光识别程序接口说明书（接口控制版）
+版本：2026-11-25（接口控制版）
+
+一、概要
+识别程序运行在树莓派上，通过相机判断灯珠亮灭，还原无人机编号和指令，并通过HTTP接口向外部程序提供状态、参数和识别结果。
+外部程序可以完成全部控制和读取操作：选择协议、修改参数、选择模式、开始测试、继续测试、读取结果、读取事件和下载诊断数据。网页界面只是现场调试和查看画面的辅助工具，不是系统的必要组成部分。
+本文只说明识别程序一侧。现场发送设备的具体型号、程序和内部实现不受本文限制。
+
+二、连接方式
+默认地址：http://192.168.1.120:5000
+默认端口：5000
+协议：HTTP
+数据格式：JSON
+字符编码：UTF-8
+外部程序必须和树莓派网络连通。调用时应设置超时，并处理树莓派重启、网线断开和服务重启。
+接口没有登录认证，只允许在可信局域网使用。接口没有开放CORS，普通跨域网页不能直接调用；Python、C++、C#、LabVIEW、桌面程序和服务端程序可以直接访问。
+
+三、接口一览
+GET /：网页调试界面。
+GET /video：MJPEG实时图像流。
+GET /status：读取帧率、协议、模式、测试进度、耗时和警告。
+GET /result：读取最近一条识别结果。
+GET /api/latest：读取最近一条识别结果，与/result基本相同。
+GET /api/events?after=序号：读取指定序号之后的新事件。
+GET /settings：读取全部参数、参数范围和配置版本。
+POST /settings：修改全部可调参数、协议、识别模式和测试次数。
+POST /continue：单次测试继续，或测试完成后重新开始。
+POST /api/continue：与/continue相同。
+GET /diagnostics：读取亮灭波形、跟踪状态和失败原因。
+GET /diagnostics.csv：下载最近约10秒的波形CSV。
+
+四、参数控制
+GET /settings返回当前参数。所有参数都可以通过POST /settings修改，不需要打开网页。
+请求头必须包含：Content-Type: application/json
+可以只发送要修改的字段，未发送的字段保持当前值。
+参数定义：
+camera_fps：相机目标帧率，只接受120。
+exposure_us：曝光时间，单位微秒。
+analogue_gain：模拟增益。
+brightness_threshold：开灯亮度阈值。
+off_brightness_threshold：灭灯亮度阈值，必须小于开灯阈值。
+min_area：最小亮区面积。
+frame_gap_ms：帧间灭灯相关参数。
+stream_enabled：网页图像流开关，布尔值。
+stream_fps：网页图像流帧率。
+protocol_mode：协议版本，可选v3、v4b、v5。
+recognition_mode：识别模式，可选normal、single、continuous。
+test_repetitions：持续测试目标次数，默认100。
+只切换V5：
+{"protocol_mode":"v5"}
+修改曝光和增益：
+{"exposure_us":2800,"analogue_gain":1.5}
+修改亮度阈值和最小面积：
+{"brightness_threshold":180,"off_brightness_threshold":145,"min_area":5}
+关闭图像流：
+{"stream_enabled":false}
+开始单次测试：
+{"recognition_mode":"single"}
+开始100次持续测试：
+{"protocol_mode":"v5","recognition_mode":"continuous","test_repetitions":100}
+一次设置全部常用参数：
+{"camera_fps":120,"exposure_us":2800,"analogue_gain":1.5,"brightness_threshold":180,"off_brightness_threshold":145,"min_area":5,"frame_gap_ms":120,"stream_enabled":false,"stream_fps":10,"protocol_mode":"v5","recognition_mode":"continuous","test_repetitions":100}
+成功响应：
+{"ok":true,"values":{...},"revision":12,"warning":""}
+参数错误返回HTTP 400：
+{"ok":false,"errors":["具体错误"]}
+修改recognition_mode会开始或重置测试。修改test_repetitions也会重置测试。修改protocol_mode会影响跟踪器。当前模式已经相同且测试次数未变化时，再次提交相同设置不会自动重开测试。
+
+五、三种模式和外部控制流程
+normal常态模式：
+1. POST /settings，发送{"recognition_mode":"normal"}。
+2. 程序持续识别，成功读取一次后不停止。
+3. 外部程序轮询/status和/api/events。
+4. 不需要调用/continue。
+single单次测试：
+1. POST /settings，发送{"recognition_mode":"single"}。
+2. /status中的recognition_paused变为true，表示等待继续。
+3. POST /continue开始本次识别。
+4. 轮询/api/events，直到收到test_completed为true的结果。
+5. 需要下一次时再次POST /continue。
+continuous持续测试：
+1. POST /settings，设置protocol_mode、recognition_mode为continuous和test_repetitions。
+2. 第一条有效CMD自动成为test.target。
+3. 每次有效CMD都使test.count增加。
+4. 与test.target不一致的有效结果会增加test.misrecognitions。
+5. test.count达到test.repetitions后，test.completed变为true。
+6. 需要重新开始同一配置时调用POST /continue。
+7. 修改recognition_mode或test_repetitions也会重置测试。
+测试期间不要修改协议、曝光、阈值、帧间灭灯参数或测试次数，否则前后的数据不属于同一组。
+POST /continue成功返回HTTP 200和ok=true。当前不需要继续时返回HTTP 409和ok=false。
+
+六、读取运行状态
+GET /status用于判断程序是否正常以及测试进行到哪里。
+主要字段：
+recognizer_fps：实际识别帧率。
+processing_fps：程序处理帧率。
+tracked_lights：当前跟踪目标数量。
+camera_fps_request：请求的相机帧率。
+protocol_version和protocol_mode：当前协议。
+protocol_block_ms：有效帧时间，V5约为400 ms。
+frame_gap_ms：帧间灭灯参数。
+exposure_us：曝光时间。
+analogue_gain：模拟增益。
+recognition_mode：normal、single或continuous。
+recognition_paused：true表示当前暂停。
+latest_tracking_time_ms：最近追踪耗时。
+latest_continue_to_result_ms：最近继续至结果耗时。
+frame_interval：包含count、p50_ms、p95_ms、p99_ms和max_ms。
+warning：警告字符串，例如low_fps。
+settings_error：相机参数应用错误。
+settings_saved：参数是否成功保存。
+test：当前测试汇总。
+latest_performance：最近结果的性能字段。
+test中的主要字段：
+mode：当前模式。
+session_id：测试组号。
+active：是否为测试模式。
+completed：本组是否完成。
+count：当前累计次数，包括误识。
+repetitions：目标次数。
+remaining：剩余次数。
+target_matches：目标命中次数。
+misrecognitions：误识次数。
+target：第一条有效CMD确定的测试目标。
+tracking_time：目标命中样本的平均、最小和最大追踪耗时。
+continue_to_result：目标命中样本的平均、最小和最大继续耗时。
+first_block_success_rate：首完整块一次成功的比例。
+外部程序判断测试完成，应检查test.completed，或检查test.count是否达到test.repetitions。
+
+七、读取单条结果
+GET /result和GET /api/latest返回最近一条结果。
+主要字段：
+boot_id：识别程序本次启动的唯一编号。
+sequence：本次启动后的递增事件序号。
+valid：结果是否有效。
+type：消息类型，例如CMD。
+drone_id：无人机编号，从1开始。
+content：指令或状态内容。
+payload：原始PAYLOAD十六进制文本。
+protocol：协议版本。
+track_id：跟踪目标编号。
+tracking_time_ms：追踪耗时。
+continue_to_result_ms：继续至结果耗时。
+first_block_to_result_ms：首完整块至结果耗时。
+camera_start_to_result_ms：本轮开始至结果耗时。
+attempts_to_result：得到结果前经历的完整块尝试次数。
+decode_cpu_ms：本次CPU解码耗时。
+decode_total_cpu_ms：累计CPU解码耗时。
+modulation_wait_ms：确认规律亮灭所花时间。
+frame_drops_to_result：本轮估计相机丢帧数。
+decode_failures：失败阶段累计计数。
+recognition_mode：结果产生时的识别模式。
+test_session_id：测试组号。
+test_index：测试序号。
+test_repetitions：目标次数。
+test_target：本组测试目标。
+test_match：本次结果是否匹配目标。
+test_misrecognitions：当前累计误识数。
+test_completed：本次结果是否完成整组测试。
+/result还会附带recognition_paused、recognition_mode、test汇总和locked_result。测试完成后locked_result保存最后锁定结果。
+外部程序不应处理valid不为true的结果。
+
+八、读取连续事件
+推荐使用GET /api/events?after=序号持续接收结果。
+第一次请求：
+GET http://192.168.1.120:5000/api/events?after=0
+返回结构：
+current_sequence：服务器当前最新事件序号。
+result：当前最近结果快照。
+events：序号大于after的新事件数组。
+推荐步骤：
+1. 第一次读取after=0，保存current_sequence。
+2. 下次请求after=上次已处理的最大sequence。
+3. 只处理sequence更大的事件。
+4. 同时保存boot_id；boot_id变化表示识别程序重启。
+5. 识别程序重启后，旧的sequence不能继续作为唯一依据。
+事件通常包含：
+boot_id、sequence、time、valid、type、drone_id、content、payload、protocol、track_id、tracking_time_ms、continue_to_result_ms、first_block_to_result_ms、attempts_to_result、decode_cpu_ms、decode_total_cpu_ms、modulation_wait_ms、frame_drops_to_result、decode_failures、recognition_mode、test_session_id、test_index、test_repetitions、test_target、test_match、test_misrecognitions、test_completed。
+事件缓冲区只保留最近一段历史，不能当作长期数据库。外部程序必须及时保存。
+不要只根据无人机编号和指令判断是否重复，必须使用boot_id和sequence。
+
+九、如何修改参数
+GET /settings先读取当前参数、允许范围和revision。外部程序修改前应先读取，避免覆盖不了解的现有设置。
+POST /settings可以只发送要修改的字段。例如：
+只修改开灯阈值：{"brightness_threshold":190}
+只修改灭灯阈值：{"off_brightness_threshold":150}
+只修改图像流：{"stream_enabled":true,"stream_fps":10}
+修改帧间灭灯：{"frame_gap_ms":120}
+切换协议：{"protocol_mode":"v5"}
+每次成功修改后，revision会增加。程序会立即应用参数并尝试保存配置。
+如果返回HTTP 400，应读取errors并修正参数。常见错误包括亮度阈值范围错误、灭灯阈值不小于开灯阈值、曝光超过允许值或JSON格式错误。
+
+十、Python调用示例
+读取状态：
+from urllib.request import urlopen
+import json
+with urlopen("http://192.168.1.120:5000/status", timeout=3) as response:
+    status = json.load(response)
+print(status["recognizer_fps"], status["recognition_mode"])
+修改参数并开始持续测试：
+from urllib.request import Request, urlopen
+import json
+values = {"protocol_mode":"v5","recognition_mode":"continuous","test_repetitions":100,"stream_enabled":False}
+request = Request("http://192.168.1.120:5000/settings", data=json.dumps(values).encode("utf-8"), headers={"Content-Type":"application/json"}, method="POST")
+with urlopen(request, timeout=5) as response:
+    result = json.load(response)
+print(result)
+读取新事件：
+from urllib.request import urlopen
+import json
+import time
+BASE = "http://192.168.1.120:5000"
+with urlopen(BASE + "/result", timeout=3) as response:
+    current = json.load(response)
+sequence = int(current.get("sequence", 0))
+while True:
+    with urlopen(BASE + f"/api/events?after={sequence}", timeout=3) as response:
+        data = json.load(response)
+    for event in data.get("events", []):
+        if event.get("valid") is True:
+            print(event.get("drone_id"), event.get("content"))
+    sequence = int(data.get("current_sequence", sequence))
+    time.sleep(0.2)
+调用继续：
+from urllib.request import Request, urlopen
+request = Request("http://192.168.1.120:5000/continue", data=b"", method="POST")
+with urlopen(request, timeout=3) as response:
+    print(response.read().decode("utf-8"))
+
+十一、网页调试工具
+网页地址：http://192.168.1.120:5000/
+网页用于查看实时画面、识别框、亮度波形、最新结果和性能诊断，也提供与接口相同的参数设置。
+网页默认约15 FPS，这只是预览帧率；内部识别仍按120 FPS采集。
+图像流开启时识别帧率可能约为110～119 FPS；关闭图像流后通常可稳定在119～120 FPS。做精确耗时测试建议关闭图像流。
+外部程序可以完全替代网页进行参数设置和测试控制。网页关闭不会影响识别和HTTP接口。
+
+十二、V5协议摘要
+PAYLOAD为5位：b4 b3表示无人机编号，00～11对应无人机1～4；b2 b1 b0表示指令编号，000～111对应指令1～8。
+计算公式：PAYLOAD = (无人机编号 << 3) | 指令编号
+V5使用扩展BCH(16,5)，生成多项式为x^10+x^8+x^5+x^4+x^2+x+1，十六进制为0x537，最多纠正3个错误位。
+16位BCH码字与固定掩码0x049F异或后形成物理码字。接收端收到后再次异或0x049F，再执行BCH解码。
+一个V5物理帧由SYNC 101010（6个码元）、DATA（16个码元）和END 10（2个码元）组成，共24个码元。每个码元约16.667 ms，有效帧约400 ms。
+示例：无人机1、指令1的PAYLOAD为00000，BCH码字为0x0000，物理码字为0x049F，完整码元流为101010 0000010010011111 10。
+V5只表达无人机编号和指令，不支持ACK、CONFIRM，也没有独立CRC。
+
+十三、半帧和失败信息
+如果开始读取时正好落在残块中，程序会记录亮灭时间线，等待残块结束和灭灯间隔，再使用下一次亮起作为第一完整帧起点。
+程序会回看最近波形寻找SYNC 101010，并比较多个候选相位，优先选择最靠帧中心且纠错最少的结果。
+正常120 FPS且第一完整帧没有严重连续丢图时，从残块任意位置开始应在约1秒内得到结果。
+decode_failures中的sync表示开头6位不是101010；end表示结尾不是10；bch表示16位数据不能恢复为合法V5数据；no_samples表示码元附近没有可用图片。
+例如{"sync":1}表示累计有一次帧头失败，不代表整次测试失败。如果后续识别正常，偶尔一次通常没有影响。
+
+十四、常见问题
+外部程序无法修改参数：检查是否为POST、Content-Type是否正确、JSON是否合法，并查看HTTP 400的errors。
+外部程序收到重复结果：必须使用boot_id和sequence去重。
+外部程序收不到结果：检查网络、端口、协议、valid字段和测试模式。单次模式必须先调用/continue。
+完全识别不到：检查协议是否为V5、灯是否在画面中、曝光是否合适、开灯阈值是否过高、最小面积是否过大。
+经常sync失败：检查是否从半帧开始、相机是否丢帧、灯珠边沿是否模糊、灭灯间隔是否足够，以及是否有强光或反光。
+经常bch失败：检查DATA的16位是否被完整拍到、是否连续漏图、镜头是否失焦或灯珠是否快速移动。
+帧率下降：先关闭图像流；如果恢复到约120 FPS，主要负载来自JPEG推流和预览。
+
+十五、更新与检查
+更新识别程序时替换树莓派上的pi_camera_recognizer_stream.py，然后重启pi-camera-recognizer服务。
+更新后依次检查：网页能打开、/status能返回JSON、/settings能返回全部参数、/result能返回JSON、/api/events?after=0能返回事件、/continue在单次模式下能启动下一次识别。
