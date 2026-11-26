@@ -1,4 +1,4 @@
-# RM_Photo-Communication
+# RM_Optical_Communication
 
 树莓派本地黑白灯光识别程序。程序使用 CSI 相机采集图像，在本机完成亮灭跟踪和协议解码，
 通过 HTTP 提供网页预览、运行状态、参数设置和识别结果。
